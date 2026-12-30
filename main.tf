@@ -280,7 +280,7 @@ resource "aws_instance" "web" {
   instance_type        = "t3.micro"
   subnet_id            = aws_subnet.public.id
   ebs_optimized        = true
-  monitoring            = true
+  monitoring           = true
   iam_instance_profile = aws_iam_instance_profile.ec2.name
 
   vpc_security_group_ids = [

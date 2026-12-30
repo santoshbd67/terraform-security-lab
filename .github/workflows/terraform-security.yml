@@ -119,9 +119,11 @@ jobs:
           cat checkov-report.json >> ai-prompt.txt
 
       # Run AI analysis
-      - name: Generate AI Security Analysis
-        run: |
-          ollama run qwen2.5:7b "$(cat ai-prompt.txt)" > ai-security-report.md
+      
+- name: Generate AI Security Analysis
+  run: |
+    ollama run qwen2.5:7b < ai-prompt.txt > ai-security-report.md
+
 
       # Upload reports
       - name: Upload Security Reports
