@@ -14,6 +14,8 @@ provider "aws" {
   region = "us-east-1"
 }
 
+data "aws_caller_identity" "current" {}
+
 # VPC
 resource "aws_vpc" "main" {
   cidr_block           = "10.0.0.0/16"
@@ -28,8 +30,7 @@ resource "aws_vpc" "main" {
 
 # Restrict default security group
 resource "aws_default_security_group" "default" {
-  vpc_id = aws_vpc.main.id
-
+  vpc_id  = aws_vpc.main.id
   ingress = []
   egress  = []
 
@@ -38,7 +39,7 @@ resource "aws_default_security_group" "default" {
   }
 }
 
-# VPC Flow Logs IAM role
+# IAM role for VPC Flow Logs
 resource "aws_iam_role" "flow_logs" {
   name = "terraform-test-flow-logs-role"
 
@@ -54,31 +55,91 @@ resource "aws_iam_role" "flow_logs" {
   })
 }
 
-# Flow Logs IAM policy
+# CloudWatch Log Group
+resource "aws_cloudwatch_log_group" "flow_logs" {
+  name              = "/aws/vpc/terraform-test-flow-logs"
+  retention_in_days = 365
+  kms_key_id        = aws_kms_key.logs.arn
+}
+
+# KMS key for CloudWatch Logs encryption
+resource "aws_kms_key" "logs" {
+  description             = "KMS key for VPC Flow Logs"
+  enable_key_rotation     = true
+  deletion_window_in_days = 10
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "EnableAccountAdministration"
+        Effect = "Allow"
+        Principal = {
+          AWS = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"
+        }
+        Action   = "kms:*"
+        Resource = "*"
+      },
+      {
+        Sid    = "AllowCloudWatchLogsEncryption"
+        Effect = "Allow"
+        Principal = {
+          Service = "logs.us-east-1.amazonaws.com"
+        }
+        Action = [
+          "kms:Encrypt",
+          "kms:Decrypt",
+          "kms:ReEncrypt*",
+          "kms:GenerateDataKey*",
+          "kms:DescribeKey"
+        ]
+        Resource = "*"
+        Condition = {
+          ArnEquals = {
+            "kms:EncryptionContext:aws:logs:arn" = aws_cloudwatch_log_group.flow_logs.arn
+          }
+        }
+      }
+    ]
+  })
+}
+
+# IAM policy for VPC Flow Logs
 resource "aws_iam_role_policy" "flow_logs" {
   name = "terraform-test-flow-logs-policy"
   role = aws_iam_role.flow_logs.id
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect = "Allow"
-      Action = [
-        "logs:CreateLogGroup",
-        "logs:CreateLogStream",
-        "logs:PutLogEvents",
-        "logs:DescribeLogGroups",
-        "logs:DescribeLogStreams"
-      ]
-      Resource = "*"
-    }]
+    Statement = [
+      {
+        Sid    = "CreateLogGroup"
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogGroup"
+        ]
+        Resource = aws_cloudwatch_log_group.flow_logs.arn
+      },
+      {
+        Sid    = "WriteLogEvents"
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+        ]
+        Resource = "${aws_cloudwatch_log_group.flow_logs.arn}:*"
+      },
+      {
+        Sid    = "DescribeLogGroups"
+        Effect = "Allow"
+        Action = [
+          "logs:DescribeLogGroups",
+          "logs:DescribeLogStreams"
+        ]
+        Resource = "*"
+      }
+    ]
   })
-}
-
-# CloudWatch Log Group
-resource "aws_cloudwatch_log_group" "flow_logs" {
-  name              = "/aws/vpc/terraform-test-flow-logs"
-  retention_in_days = 30
 }
 
 # VPC Flow Logs
@@ -169,7 +230,7 @@ resource "aws_security_group" "web" {
   }
 }
 
-# EC2 Instance
+# Amazon Linux 2023 AMI
 data "aws_ami" "amazon_linux" {
   most_recent = true
   owners      = ["amazon"]
@@ -185,16 +246,59 @@ data "aws_ami" "amazon_linux" {
   }
 }
 
+# IAM role for EC2
+resource "aws_iam_role" "ec2" {
+  name = "terraform-test-ec2-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Principal = {
+        Service = "ec2.amazonaws.com"
+      }
+      Action = "sts:AssumeRole"
+    }]
+  })
+}
+
+# Attach Systems Manager permissions
+resource "aws_iam_role_policy_attachment" "ec2_ssm" {
+  role       = aws_iam_role.ec2.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+# EC2 Instance Profile
+resource "aws_iam_instance_profile" "ec2" {
+  name = "terraform-test-ec2-profile"
+  role = aws_iam_role.ec2.name
+}
+
+# EC2 Instance
 resource "aws_instance" "web" {
-  ami           = data.aws_ami.amazon_linux.id
-  instance_type = "t3.micro"
-  subnet_id     = aws_subnet.public.id
+  ami                  = data.aws_ami.amazon_linux.id
+  instance_type        = "t3.micro"
+  subnet_id            = aws_subnet.public.id
+  ebs_optimized        = true
+  monitoring            = true
+  iam_instance_profile = aws_iam_instance_profile.ec2.name
 
   vpc_security_group_ids = [
     aws_security_group.web.id
   ]
 
   associate_public_ip_address = false
+
+  metadata_options {
+    http_endpoint = "enabled"
+    http_tokens   = "required"
+  }
+
+  root_block_device {
+    encrypted   = true
+    volume_type = "gp3"
+    volume_size = 8
+  }
 
   tags = {
     Name        = "terraform-test-ec2"
