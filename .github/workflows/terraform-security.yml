@@ -125,6 +125,7 @@ jobs:
     ollama run qwen2.5:7b < ai-prompt.txt > ai-security-report.md
 
 
+
       # Upload reports
       - name: Upload Security Reports
         if: always()
