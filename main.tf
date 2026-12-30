@@ -12,6 +12,14 @@ terraform {
 
 provider "aws" {
   region = "us-east-1"
+
+  default_tags {
+    tags = {
+      Project     = "terraform-security-lab"
+      Environment = "dev"
+      ManagedBy   = "Terraform"
+    }
+  }
 }
 
 # --------------------------------------------------
@@ -21,7 +29,50 @@ provider "aws" {
 variable "ssh_allowed_cidr" {
   description = "Trusted public IP allowed to SSH into EC2"
   type        = string
-  default     = "203.0.113.10/32"
+
+  validation {
+    condition     = can(cidrhost(var.ssh_allowed_cidr, 0)) && can(regex("/32$", var.ssh_allowed_cidr))
+    error_message = "Provide a valid single IPv4 address in /32 CIDR format."
+  }
+}
+
+variable "admin_allowed_cidr" {
+  description = "Trusted IP allowed to access HTTPS"
+  type        = string
+
+  validation {
+    condition     = can(cidrhost(var.admin_allowed_cidr, 0)) && can(regex("/32$", var.admin_allowed_cidr))
+    error_message = "Provide a valid single IPv4 address in /32 CIDR format."
+  }
+}
+
+# --------------------------------------------------
+# Data Source - Latest Amazon Linux 2023 AMI
+# --------------------------------------------------
+
+data "aws_ami" "amazon_linux" {
+  most_recent = true
+  owners      = ["amazon"]
+
+  filter {
+    name   = "name"
+    values = ["al2023-ami-2023.*-x86_64"]
+  }
+
+  filter {
+    name   = "architecture"
+    values = ["x86_64"]
+  }
+
+  filter {
+    name   = "virtualization-type"
+    values = ["hvm"]
+  }
+
+  filter {
+    name   = "root-device-type"
+    values = ["ebs"]
+  }
 }
 
 # --------------------------------------------------
@@ -34,8 +85,7 @@ resource "aws_vpc" "main" {
   enable_dns_hostnames = true
 
   tags = {
-    Name        = "dev-vpc"
-    Environment = "dev"
+    Name = "dev-vpc"
   }
 }
 
@@ -103,7 +153,7 @@ resource "aws_route_table_association" "public" {
 }
 
 # --------------------------------------------------
-# CloudWatch Log Group for VPC Flow Logs
+# CloudWatch Log Group
 # --------------------------------------------------
 
 resource "aws_cloudwatch_log_group" "vpc_flow_logs" {
@@ -115,18 +165,24 @@ resource "aws_cloudwatch_log_group" "vpc_flow_logs" {
   }
 }
 
+# --------------------------------------------------
 # IAM Role for VPC Flow Logs
+# --------------------------------------------------
+
 resource "aws_iam_role" "flow_logs" {
   name = "dev-vpc-flow-logs-role"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
+
     Statement = [
       {
         Effect = "Allow"
+
         Principal = {
           Service = "vpc-flow-logs.amazonaws.com"
         }
+
         Action = "sts:AssumeRole"
       }
     ]
@@ -139,20 +195,27 @@ resource "aws_iam_role_policy" "flow_logs" {
 
   policy = jsonencode({
     Version = "2012-10-17"
+
     Statement = [
       {
         Effect = "Allow"
+
         Action = [
           "logs:CreateLogStream",
           "logs:PutLogEvents",
           "logs:DescribeLogGroups",
           "logs:DescribeLogStreams"
         ]
+
         Resource = "${aws_cloudwatch_log_group.vpc_flow_logs.arn}:*"
       }
     ]
   })
 }
+
+# --------------------------------------------------
+# VPC Flow Logs
+# --------------------------------------------------
 
 resource "aws_flow_log" "vpc" {
   vpc_id               = aws_vpc.main.id
@@ -161,7 +224,9 @@ resource "aws_flow_log" "vpc" {
   log_destination      = aws_cloudwatch_log_group.vpc_flow_logs.arn
   iam_role_arn         = aws_iam_role.flow_logs.arn
 
-  depends_on = [aws_iam_role_policy.flow_logs]
+  depends_on = [
+    aws_iam_role_policy.flow_logs
+  ]
 }
 
 # --------------------------------------------------
@@ -170,19 +235,19 @@ resource "aws_flow_log" "vpc" {
 
 resource "aws_security_group" "web" {
   name        = "dev-web-sg"
-  description = "Allow restricted HTTP and SSH traffic"
+  description = "Restricted HTTPS and SSH access"
   vpc_id      = aws_vpc.main.id
 
   ingress {
-    description = "Allow HTTP traffic"
-    from_port   = 80
-    to_port     = 80
+    description = "HTTPS access from trusted IP"
+    from_port   = 443
+    to_port     = 443
     protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+    cidr_blocks = [var.admin_allowed_cidr]
   }
 
   ingress {
-    description = "Allow SSH from trusted IP"
+    description = "SSH access from trusted IP"
     from_port   = 22
     to_port     = 22
     protocol    = "tcp"
@@ -190,7 +255,7 @@ resource "aws_security_group" "web" {
   }
 
   egress {
-    description = "Allow HTTPS outbound traffic"
+    description = "HTTPS outbound traffic"
     from_port   = 443
     to_port     = 443
     protocol    = "tcp"
@@ -207,24 +272,28 @@ resource "aws_security_group" "web" {
 # --------------------------------------------------
 
 resource "aws_instance" "web" {
-  ami                         = "ami-0c02fb55956c7d316"
+  ami                         = data.aws_ami.amazon_linux.id
   instance_type               = "t3.micro"
   subnet_id                   = aws_subnet.public.id
   vpc_security_group_ids      = [aws_security_group.web.id]
   associate_public_ip_address = false
 
   root_block_device {
-    encrypted = true
+    encrypted             = true
+    volume_type           = "gp3"
+    delete_on_termination = true
   }
 
   metadata_options {
-    http_endpoint = "enabled"
-    http_tokens   = "required"
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
   }
 
+  monitoring = true
+
   tags = {
-    Name        = "dev-web-server"
-    Environment = "dev"
+    Name = "dev-web-server"
   }
 }
 
@@ -233,17 +302,21 @@ resource "aws_instance" "web" {
 # --------------------------------------------------
 
 output "vpc_id" {
-  value = aws_vpc.main.id
+  description = "VPC ID"
+  value       = aws_vpc.main.id
 }
 
 output "subnet_id" {
-  value = aws_subnet.public.id
+  description = "Subnet ID"
+  value       = aws_subnet.public.id
 }
 
 output "security_group_id" {
-  value = aws_security_group.web.id
+  description = "Web Security Group ID"
+  value       = aws_security_group.web.id
 }
 
 output "ec2_instance_id" {
-  value = aws_instance.web.id
+  description = "EC2 Instance ID"
+  value       = aws_instance.web.id
 }
