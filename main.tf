@@ -296,7 +296,7 @@ resource "aws_instance" "web" {
 
   root_block_device {
     encrypted   = true
-    volume_type = "gp3"
+    volume_type = "gp7"
     volume_size = 8
   }
 
